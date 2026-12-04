@@ -1,0 +1,67 @@
+{
+  "_backupMetadata": {
+    "capturedAt": "2026-11-25T14:10:00+02:00",
+    "source": "Running Docker container 'n8n' (workflow id: 1Y1BAw3Mr82rpLUk, versionCounter: 9)",
+    "note": "Credentials and personal user/project metadata stripped prior to repository storage."
+  },
+  "id": "1Y1BAw3Mr82rpLUk",
+  "name": "HOTEL_M3_NOTIFICATIONS_ESCALATION",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "237319d9-83cb-4621-9d4d-f63dd0e34f41",
+      "name": "Every 15 Minutes Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT t.id AS task_id, t.title, t.priority, t.status, t.due_at, e.id AS employee_id, p.id AS profile_id, p.full_name AS employee_name, d.name AS department_name FROM public.tasks t LEFT JOIN public.employees e ON e.id = t.assigned_employee_id LEFT JOIN public.profiles p ON p.id = e.profile_id LEFT JOIN public.departments d ON d.id = t.department_id WHERE t.status IN ('assigned', 'in_progress') AND t.due_at < now() AND NOT EXISTS (SELECT 1 FROM public.notifications n WHERE n.message LIKE '%' || t.id::text || '%' AND n.created_at > now() - interval '30 minutes');",
+        "options": {}
+      },
+      "id": "993403da-3b01-4bb3-9b36-bc05a372482e",
+      "name": "Find Overdue Tasks Breaching SLA",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [272, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.notifications (profile_id, title, message, is_read)\nSELECT\n  p.id,\n  'URGENT SLA BREACH: ' || '{{ String($json.title || \"\").replace(/'/g, \"''\") }}',\n  'Task \"' || '{{ String($json.title || \"\").replace(/'/g, \"''\") }}' || '\" in ' || '{{ String($json.department_name || \"Operations\").replace(/'/g, \"''\") }}' || ' is past its SLA deadline! Ref: ' || '{{ $json.task_id }}',\n  false\nFROM public.profiles p\nWHERE p.role = 'admin'\n\nUNION ALL\n\nSELECT\n  NULLIF(NULLIF('{{ $json.profile_id || \"\" }}', ''), 'null')::uuid,\n  'SLA Delayed Warning: ' || '{{ String($json.title || \"\").replace(/'/g, \"''\") }}',\n  'Your assigned task \"' || '{{ String($json.title || \"\").replace(/'/g, \"''\") }}' || '\" is overdue. Ref: ' || '{{ $json.task_id }}',\n  false\nWHERE NULLIF(NULLIF('{{ $json.profile_id || \"\" }}', ''), 'null') IS NOT NULL;",
+        "options": {}
+      },
+      "id": "67d1ef4c-925c-4bf0-aa31-da01d543d55c",
+      "name": "Insert Escalation Notifications",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [528, 0]
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes Schedule": {
+      "main": [[{ "node": "Find Overdue Tasks Breaching SLA", "type": "main", "index": 0 }]]
+    },
+    "Find Overdue Tasks Breaching SLA": {
+      "main": [[{ "node": "Insert Escalation Notifications", "type": "main", "index": 0 }]]
+    },
+    "Insert Escalation Notifications": {
+      "main": [[]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

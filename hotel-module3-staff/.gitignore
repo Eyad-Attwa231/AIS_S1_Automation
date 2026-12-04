@@ -1,0 +1,34 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-ssr/
+coverage/
+*.local
+
+# Environment secrets (NEVER commit real .env files)
+.env
+.env.*
+!.env.example
+
+# Logs, local database dumps & backups
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tsbuildinfo
+*.dump
+*.bak
+*.sql.gz
+*.sqlite
+
+# Local Docker / n8n runtime volumes
+n8n_data/
+docker_volumes/
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

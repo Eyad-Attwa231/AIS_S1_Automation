@@ -1,0 +1,148 @@
+{
+  "name": "HOTEL_M3_NOTIFICATIONS_ESCALATION",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-cron",
+      "name": "Every 15 Minutes Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  t.id AS task_id,\n  t.title,\n  t.priority,\n  t.status,\n  t.due_at,\n  t.department_id,\n  t.assigned_employee_id,\n  e.id AS employee_id,\n  p.id AS profile_id,\n  p.full_name AS employee_name,\n  COALESCE(d.name, 'Operations') AS department_name,\n  (\n    t.auto_reassigned_at IS NOT NULL\n    OR EXISTS (\n      SELECT 1\n      FROM public.task_events te\n      WHERE te.task_id = t.id\n        AND te.event_type = 'reassigned'\n        AND te.source = 'n8n'\n    )\n    OR EXISTS (\n      SELECT 1\n      FROM public.notifications n\n      WHERE n.message LIKE '%' || t.id::text || '%'\n        AND (\n          n.title LIKE 'Task Auto-Reassigned:%'\n          OR n.title LIKE 'Overdue Task Reassigned to You:%'\n          OR n.message LIKE '%[REASSIGNED_ONCE]%'\n        )\n    )\n  ) AS already_reassigned\nFROM public.tasks t\nLEFT JOIN public.employees e ON e.id = t.assigned_employee_id\nLEFT JOIN public.profiles p ON p.id = e.profile_id\nLEFT JOIN public.departments d ON d.id = t.department_id\nWHERE t.status IN ('assigned', 'in_progress')\n  AND t.due_at IS NOT NULL\n  AND t.due_at < now()\n  AND NOT EXISTS (\n    SELECT 1\n    FROM public.notifications n\n    WHERE n.message LIKE '%' || t.id::text || '%'\n      AND (\n        n.title LIKE 'URGENT SLA BREACH:%'\n        OR n.title LIKE 'SLA Delayed Warning:%'\n      )\n      AND n.created_at > now() - interval '30 minutes'\n  );"
+      },
+      "id": "node-find-overdue-tasks",
+      "name": "Find Overdue Tasks Breaching SLA",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH target_task AS (\n  SELECT\n    t.id,\n    t.title,\n    COALESCE(d.name, 'Operations') AS department_name,\n    e.profile_id AS assignee_profile_id\n  FROM public.tasks t\n  LEFT JOIN public.departments d ON d.id = t.department_id\n  LEFT JOIN public.employees e ON e.id = t.assigned_employee_id\n  WHERE t.id = NULLIF(NULLIF('{{ $json.task_id || \"\" }}', ''), 'null')::uuid\n    AND t.status IN ('assigned', 'in_progress')\n    AND t.due_at IS NOT NULL\n    AND t.due_at < now()\n)\nINSERT INTO public.notifications (profile_id, title, message, is_read)\nSELECT\n  p.id,\n  'URGENT SLA BREACH: ' || tt.title,\n  'Task \"' || tt.title || '\" in ' || tt.department_name || ' is past its SLA deadline! Ref: ' || tt.id::text,\n  false\nFROM target_task tt\nCROSS JOIN public.profiles p\nWHERE p.role = 'admin'\n  AND NOT EXISTS (\n    SELECT 1\n    FROM public.notifications existing\n    WHERE existing.profile_id = p.id\n      AND existing.title LIKE 'URGENT SLA BREACH:%'\n      AND existing.message LIKE '%' || tt.id::text || '%'\n      AND existing.created_at > now() - interval '30 minutes'\n  )\n\nUNION ALL\n\nSELECT\n  tt.assignee_profile_id,\n  'SLA Delayed Warning: ' || tt.title,\n  'Your assigned task \"' || tt.title || '\" is overdue. Ref: ' || tt.id::text,\n  false\nFROM target_task tt\nWHERE tt.assignee_profile_id IS NOT NULL\n  AND NOT EXISTS (\n    SELECT 1\n    FROM public.notifications existing\n    WHERE existing.profile_id = tt.assignee_profile_id\n      AND existing.title LIKE 'SLA Delayed Warning:%'\n      AND existing.message LIKE '%' || tt.id::text || '%'\n      AND existing.created_at > now() - interval '30 minutes'\n  );"
+      },
+      "id": "node-insert-escalation-notifs",
+      "name": "Insert Escalation Notifications",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $('Find Overdue Tasks Breaching SLA').item.json.status }}",
+              "operation": "equal",
+              "value2": "assigned"
+            }
+          ],
+          "boolean": [
+            {
+              "value1": "={{ Boolean($('Find Overdue Tasks Breaching SLA').item.json.already_reassigned) }}",
+              "value2": false
+            }
+          ]
+        },
+        "combineOperation": "all"
+      },
+      "id": "node-if-eligible-reassignment",
+      "name": "Eligible for Auto-Reassignment? (Assigned & Once Only)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [960, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  t_ctx.task_id,\n  t_ctx.title,\n  t_ctx.priority,\n  t_ctx.status,\n  t_ctx.department_id,\n  t_ctx.department_name,\n  t_ctx.old_employee_id,\n  t_ctx.old_profile_id,\n  t_ctx.old_employee_name,\n  cand.employee_id AS new_employee_id,\n  cand.profile_id AS new_profile_id,\n  cand.full_name AS new_employee_name,\n  cand.workload_score,\n  cand.active_tasks_count\nFROM (\n  SELECT\n    t.id AS task_id,\n    t.title,\n    t.priority,\n    t.status,\n    t.department_id,\n    t.auto_reassigned_at,\n    COALESCE(d.name, 'Operations') AS department_name,\n    e.id AS old_employee_id,\n    p.id AS old_profile_id,\n    COALESCE(p.full_name, 'Previous Assignee') AS old_employee_name\n  FROM public.tasks t\n  LEFT JOIN public.departments d ON d.id = t.department_id\n  LEFT JOIN public.employees e ON e.id = t.assigned_employee_id\n  LEFT JOIN public.profiles p ON p.id = e.profile_id\n  WHERE t.id = NULLIF(NULLIF('{{ $('Find Overdue Tasks Breaching SLA').item.json.task_id || \"\" }}', ''), 'null')::uuid\n) t_ctx\nLEFT JOIN LATERAL (\n  SELECT\n    e.id AS employee_id,\n    e.profile_id,\n    p.full_name,\n    EXISTS (\n      SELECT 1\n      FROM public.shifts s\n      WHERE s.employee_id = e.id\n        AND s.start_time <= now()\n        AND now() < s.end_time\n    ) AS on_shift_now,\n    COALESCE(\n      SUM(\n        CASE t.priority\n          WHEN 'urgent' THEN 3\n          WHEN 'high' THEN 2\n          WHEN 'normal' THEN 1\n          WHEN 'low' THEN 1\n          ELSE 0\n        END\n      ),\n      0\n    ) AS workload_score,\n    COUNT(t.id) AS active_tasks_count\n  FROM public.employees e\n  JOIN public.profiles p ON p.id = e.profile_id\n  LEFT JOIN public.tasks t\n    ON t.assigned_employee_id = e.id\n   AND t.status IN ('assigned', 'in_progress')\n  WHERE e.department_id = t_ctx.department_id\n    AND e.is_active = true\n    AND t_ctx.auto_reassigned_at IS NULL\n    AND (t_ctx.old_employee_id IS NULL OR e.id <> t_ctx.old_employee_id)\n    AND NOT EXISTS (\n      SELECT 1\n      FROM public.task_events te\n      WHERE te.task_id = t_ctx.task_id\n        AND te.event_type = 'reassigned'\n        AND te.source = 'n8n'\n    )\n  GROUP BY e.id, e.profile_id, p.full_name\n  ORDER BY on_shift_now DESC, workload_score ASC, active_tasks_count ASC, e.id ASC\n  LIMIT 1\n) cand ON true;"
+      },
+      "id": "node-find-replacement-employee",
+      "name": "Find Replacement Active Staff with Lowest Workload",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1240, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.new_employee_id || '' }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "node-if-replacement-found",
+      "name": "Other Active Employee Available?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1500, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH audit_ctx AS (\n  SELECT\n    set_config('hms.audit_source', 'n8n', true),\n    set_config('hms.audit_reason', 'One-time automated overdue SLA reassignment', true)\n),\nreassigned_task AS (\n  UPDATE public.tasks t\n  SET assigned_employee_id = NULLIF(NULLIF('{{ $json.new_employee_id || \"\" }}', ''), 'null')::uuid,\n      status = 'assigned',\n      auto_reassigned_at = now(),\n      auto_reassigned_from = t.assigned_employee_id\n  FROM audit_ctx\n  WHERE t.id = NULLIF(NULLIF('{{ $json.task_id || \"\" }}', ''), 'null')::uuid\n    AND t.status = 'assigned'\n    AND t.auto_reassigned_at IS NULL\n    AND (t.assigned_employee_id IS NOT DISTINCT FROM NULLIF(NULLIF('{{ $json.old_employee_id || \"\" }}', ''), 'null')::uuid)\n    AND NOT EXISTS (\n      SELECT 1\n      FROM public.task_events te\n      WHERE te.task_id = t.id\n        AND te.event_type = 'reassigned'\n        AND te.source = 'n8n'\n    )\n  RETURNING t.id, t.title\n),\ninserted_notifs AS (\n  INSERT INTO public.notifications (profile_id, title, message, is_read)\n  SELECT\n    NULLIF(NULLIF('{{ $json.new_profile_id || \"\" }}', ''), 'null')::uuid,\n    'Overdue Task Reassigned to You: ' || rt.title,\n    'You have been assigned overdue task \"' || rt.title || '\" in ' || '{{ String($json.department_name || \"Operations\").replace(/'/g, \"''\") }}' || ' (reassigned due to SLA breach). [REASSIGNED_ONCE] Ref: ' || rt.id::text,\n    false\n  FROM reassigned_task rt\n  WHERE NULLIF(NULLIF('{{ $json.new_profile_id || \"\" }}', ''), 'null') IS NOT NULL\n\n  UNION ALL\n\n  SELECT\n    p.id,\n    'Task Auto-Reassigned: ' || rt.title,\n    'Task \"' || rt.title || '\" in ' || '{{ String($json.department_name || \"Operations\").replace(/'/g, \"''\") }}' || ' was overdue in assigned status and has been automatically reassigned from ' || '{{ String($json.old_employee_name || \"Previous Assignee\").replace(/'/g, \"''\") }}' || ' to ' || '{{ String($json.new_employee_name || \"New Assignee\").replace(/'/g, \"''\") }}' || '. [REASSIGNED_ONCE] Ref: ' || rt.id::text,\n    false\n  FROM reassigned_task rt\n  CROSS JOIN public.profiles p\n  WHERE p.role = 'admin'\n  RETURNING id\n)\nSELECT\n  EXISTS (SELECT 1 FROM reassigned_task) AS did_reassign,\n  (SELECT COUNT(*) FROM inserted_notifs) AS notifications_created;"
+      },
+      "id": "node-reassign-overdue-task",
+      "name": "Atomic Reassign Overdue Task & Notify",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1780, 220]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.notifications (profile_id, title, message, is_read)\nSELECT\n  p.id,\n  'Auto-Reassignment Unavailable: ' || t.title,\n  'Overdue task \"' || t.title || '\" in ' || COALESCE(d.name, 'Operations') || ' is still in assigned status, but no other active employee is available in the department for reassignment. Ref: ' || t.id::text,\n  false\nFROM public.tasks t\nLEFT JOIN public.departments d ON d.id = t.department_id\nCROSS JOIN public.profiles p\nWHERE t.id = NULLIF(NULLIF('{{ $json.task_id || \"\" }}', ''), 'null')::uuid\n  AND t.status = 'assigned'\n  AND p.role = 'admin'\n  AND NOT EXISTS (\n    SELECT 1\n    FROM public.notifications existing\n    WHERE existing.profile_id = p.id\n      AND existing.title LIKE 'Auto-Reassignment Unavailable:%'\n      AND existing.message LIKE '%' || t.id::text || '%'\n      AND existing.created_at > now() - interval '60 minutes'\n  );"
+      },
+      "id": "node-notify-admin-no-replacement",
+      "name": "Notify Admin Only (No Replacement Available)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1780, 420]
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes Schedule": {
+      "main": [[{ "node": "Find Overdue Tasks Breaching SLA", "type": "main", "index": 0 }]]
+    },
+    "Find Overdue Tasks Breaching SLA": {
+      "main": [[{ "node": "Insert Escalation Notifications", "type": "main", "index": 0 }]]
+    },
+    "Insert Escalation Notifications": {
+      "main": [[{ "node": "Eligible for Auto-Reassignment? (Assigned & Once Only)", "type": "main", "index": 0 }]]
+    },
+    "Eligible for Auto-Reassignment? (Assigned & Once Only)": {
+      "main": [
+        [{ "node": "Find Replacement Active Staff with Lowest Workload", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Find Replacement Active Staff with Lowest Workload": {
+      "main": [[{ "node": "Other Active Employee Available?", "type": "main", "index": 0 }]]
+    },
+    "Other Active Employee Available?": {
+      "main": [
+        [{ "node": "Atomic Reassign Overdue Task & Notify", "type": "main", "index": 0 }],
+        [{ "node": "Notify Admin Only (No Replacement Available)", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

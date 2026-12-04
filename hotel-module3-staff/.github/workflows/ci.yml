@@ -1,0 +1,46 @@
+name: Module 3 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, Typecheck, Integration Tests & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run static linter (oxlint)
+        run: npm run lint
+
+      - name: Run TypeScript project check
+        run: npm run typecheck
+
+      - name: Run unit, UI & real PGlite PostgreSQL integration tests
+        run: npm test
+
+      - name: Build production bundle (no AI API key required)
+        env:
+          VITE_SUPABASE_URL: https://ci-placeholder.supabase.co
+          VITE_SUPABASE_ANON_KEY: ci-publishable-anon-placeholder
+          VITE_ENABLE_ADMIN_BROWSER_TASK_CREATE: 'false'
+          VITE_ALLOW_DIRECT_ADMIN_FALLBACK: 'false'
+        run: npm run build
