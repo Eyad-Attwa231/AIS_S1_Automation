@@ -1,0 +1,201 @@
+{
+  "name": "HOTEL_M3_TASK_ASSIGNMENT",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hotel-m3-task-assignment",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Webhook Trigger (Supabase DB Webhook / Gateway)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ (!$env.N8N_WEBHOOK_SECRET || ($json.headers && ($json.headers['x-webhook-secret'] === $env.N8N_WEBHOOK_SECRET))) && Boolean($json.body?.task_id || $json.body?.record?.id) }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-validate-task",
+      "name": "Validate Secret & Task ID",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [400, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  f.id,\n  f.title,\n  f.department_id,\n  f.department_name,\n  f.priority,\n  f.status,\n  f.assigned_employee_id\nFROM (SELECT 1) AS anchor\nLEFT JOIN LATERAL (\n  SELECT\n    t.id,\n    t.title,\n    t.department_id,\n    COALESCE(d.name, 'Operations') AS department_name,\n    t.priority,\n    t.status,\n    t.assigned_employee_id\n  FROM public.tasks t\n  LEFT JOIN public.departments d ON d.id = t.department_id\n  WHERE t.id = NULLIF(NULLIF('{{ ($json.body?.task_id || $json.body?.record?.id) || \"\" }}', ''), 'null')::uuid\n  LIMIT 1\n) f ON true;"
+      },
+      "id": "node-check-task-state",
+      "name": "Fetch Task & Check State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [640, 260]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ !$json.id || Boolean($json.assigned_employee_id) || $json.status !== 'pending' }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-if-already-assigned",
+      "name": "Already Assigned or Non-Pending? (Idempotency)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [880, 260]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  cand.employee_id,\n  cand.profile_id,\n  cand.full_name,\n  cand.on_shift_now,\n  cand.workload_score,\n  cand.active_tasks_count\nFROM (SELECT 1) AS anchor\nLEFT JOIN LATERAL (\n  SELECT\n    e.id AS employee_id,\n    e.profile_id,\n    p.full_name,\n    EXISTS (\n      SELECT 1\n      FROM public.shifts s\n      WHERE s.employee_id = e.id\n        AND s.start_time <= now()\n        AND now() < s.end_time\n    ) AS on_shift_now,\n    COALESCE(\n      SUM(\n        CASE t.priority\n          WHEN 'urgent' THEN 3\n          WHEN 'high' THEN 2\n          WHEN 'normal' THEN 1\n          WHEN 'low' THEN 1\n          ELSE 0\n        END\n      ),\n      0\n    ) AS workload_score,\n    COUNT(t.id) AS active_tasks_count\n  FROM public.employees e\n  JOIN public.profiles p ON p.id = e.profile_id\n  LEFT JOIN public.tasks t\n    ON t.assigned_employee_id = e.id\n   AND t.status IN ('assigned', 'in_progress')\n  WHERE e.department_id = NULLIF(NULLIF('{{ $('Fetch Task & Check State').item.json.department_id || \"\" }}', ''), 'null')::uuid\n    AND e.is_active = true\n  GROUP BY e.id, e.profile_id, p.full_name\n  ORDER BY on_shift_now DESC, workload_score ASC, active_tasks_count ASC, e.id ASC\n  LIMIT 1\n) cand ON true;"
+      },
+      "id": "node-find-best-candidate",
+      "name": "Find Active Staff with Lowest Workload",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 360]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.employee_id || '' }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "node-if-candidate-found",
+      "name": "Active Candidate Available?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1380, 360]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH audit_ctx AS (\n  SELECT set_config('hms.audit_source', 'n8n', true)\n),\nupdated_task AS (\n  UPDATE public.tasks\n  SET assigned_employee_id = NULLIF(NULLIF('{{ $json.employee_id || \"\" }}', ''), 'null')::uuid,\n      status = 'assigned'\n  FROM audit_ctx\n  WHERE id = NULLIF(NULLIF('{{ $('Fetch Task & Check State').item.json.id || \"\" }}', ''), 'null')::uuid\n    AND assigned_employee_id IS NULL\n    AND status = 'pending'\n  RETURNING id, title, priority, status, assigned_employee_id\n),\ninserted_notif AS (\n  INSERT INTO public.notifications (profile_id, title, message, is_read)\n  SELECT\n    NULLIF(NULLIF('{{ $json.profile_id || \"\" }}', ''), 'null')::uuid,\n    'New Task Assigned',\n    'You have been assigned task: ' || ut.title || ' (Ref: ' || ut.id::text || ')',\n    false\n  FROM updated_task ut\n  WHERE NULLIF(NULLIF('{{ $json.profile_id || \"\" }}', ''), 'null') IS NOT NULL\n    AND NOT EXISTS (\n      SELECT 1\n      FROM public.notifications n\n      WHERE n.profile_id = NULLIF(NULLIF('{{ $json.profile_id || \"\" }}', ''), 'null')::uuid\n        AND n.title = 'New Task Assigned'\n        AND n.message LIKE '%' || ut.id::text || '%'\n    )\n  RETURNING id\n)\nSELECT\n  COALESCE((SELECT id::text FROM updated_task), '{{ $('Fetch Task & Check State').item.json.id || \"\" }}') AS task_id,\n  EXISTS (SELECT 1 FROM updated_task) AS did_assign;"
+      },
+      "id": "node-atomic-assign-and-notify",
+      "name": "Atomic Assign Task & Notify Staff",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1640, 280]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.notifications (profile_id, title, message, is_read)\nSELECT\n  p.id,\n  'Unassigned Task Alert: ' || t.title,\n  'No active staff member is available in ' || COALESCE(d.name, 'Operations') || ' to take pending task \"' || t.title || '\". Ref: ' || t.id::text,\n  false\nFROM public.tasks t\nLEFT JOIN public.departments d ON d.id = t.department_id\nCROSS JOIN public.profiles p\nWHERE t.id = NULLIF(NULLIF('{{ $('Fetch Task & Check State').item.json.id || \"\" }}', ''), 'null')::uuid\n  AND t.assigned_employee_id IS NULL\n  AND t.status = 'pending'\n  AND p.role = 'admin'\n  AND NOT EXISTS (\n    SELECT 1\n    FROM public.notifications n\n    WHERE n.profile_id = p.id\n      AND n.title LIKE 'Unassigned Task Alert:%'\n      AND n.message LIKE '%' || t.id::text || '%'\n  )\nRETURNING id;"
+      },
+      "id": "node-notify-admin-no-staff",
+      "name": "Notify Admin (No Active Staff in Department)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1640, 460]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: $json.did_assign ? 'success' : 'skipped_concurrent', message: $json.did_assign ? 'Task assigned successfully' : 'Task was concurrently assigned by another worker', task_id: $json.task_id } }}",
+        "options": {}
+      },
+      "id": "node-respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1900, 280]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'pending_no_staff', message: 'Task kept pending; admins notified because no active staff was available' } }}",
+        "options": {}
+      },
+      "id": "node-respond-no-staff",
+      "name": "Respond Pending (No Staff)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1900, 460]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'skipped', message: 'Task not found, already assigned, or no longer pending' } }}",
+        "options": {}
+      },
+      "id": "node-respond-skipped",
+      "name": "Respond Skipped",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1140, 160]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'rejected', message: 'Invalid webhook secret or missing task_id' } }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "node-respond-rejected",
+      "name": "Respond Unauthorized or Invalid",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [640, 460]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger (Supabase DB Webhook / Gateway)": {
+      "main": [[{ "node": "Validate Secret & Task ID", "type": "main", "index": 0 }]]
+    },
+    "Validate Secret & Task ID": {
+      "main": [
+        [{ "node": "Fetch Task & Check State", "type": "main", "index": 0 }],
+        [{ "node": "Respond Unauthorized or Invalid", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fetch Task & Check State": {
+      "main": [[{ "node": "Already Assigned or Non-Pending? (Idempotency)", "type": "main", "index": 0 }]]
+    },
+    "Already Assigned or Non-Pending? (Idempotency)": {
+      "main": [
+        [{ "node": "Respond Skipped", "type": "main", "index": 0 }],
+        [{ "node": "Find Active Staff with Lowest Workload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Find Active Staff with Lowest Workload": {
+      "main": [[{ "node": "Active Candidate Available?", "type": "main", "index": 0 }]]
+    },
+    "Active Candidate Available?": {
+      "main": [
+        [{ "node": "Atomic Assign Task & Notify Staff", "type": "main", "index": 0 }],
+        [{ "node": "Notify Admin (No Active Staff in Department)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Atomic Assign Task & Notify Staff": {
+      "main": [[{ "node": "Respond Success", "type": "main", "index": 0 }]]
+    },
+    "Notify Admin (No Active Staff in Department)": {
+      "main": [[{ "node": "Respond Pending (No Staff)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

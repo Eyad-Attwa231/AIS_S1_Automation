@@ -1,0 +1,160 @@
+{
+  "_backupMetadata": {
+    "capturedAt": "2026-11-25T14:10:00+02:00",
+    "source": "Running Docker container 'n8n' (workflow id: Z9XArSn8DkFMR0Il, versionCounter: 18)",
+    "note": "Credentials and personal user/project metadata stripped prior to repository storage."
+  },
+  "id": "Z9XArSn8DkFMR0Il",
+  "name": "HOTEL_M3_TASK_ASSIGNMENT",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hotel-m3-task-assignment",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "6009b012-d79c-48aa-81c6-1ee750ecc32a",
+      "name": "Webhook Trigger (Supabase DB Webhook / Gateway)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-96, 816]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.body.task_id || $json.body.record.id }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "54088a20-7b6a-41ad-b8a0-c93952cf47c2",
+      "name": "Validate Task ID Exists",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [144, 816]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT t.id, t.department_id, t.priority, t.status, t.assigned_employee_id \nFROM public.tasks t \nWHERE t.id = '{{ $json.body.task_id || $json.body.record.id }}'::uuid \nLIMIT 1;",
+        "options": {}
+      },
+      "id": "c81ca5e6-16d7-4e31-8535-2185969b5b8d",
+      "name": "Fetch Task & Check State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [384, 816]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ Boolean($json.assigned_employee_id) }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "0e552884-f6d8-451a-98c1-2d17f57a1a3b",
+      "name": "Already Assigned? (Idempotency)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [624, 816]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT e.id AS employee_id, e.profile_id, p.full_name, COUNT(t.id) AS active_tasks_count \nFROM public.employees e \nJOIN public.profiles p ON p.id = e.profile_id \nLEFT JOIN public.tasks t ON t.assigned_employee_id = e.id AND t.status IN ('assigned', 'in_progress') \nWHERE e.department_id = '{{ $('Fetch Task & Check State').item.json.department_id }}'::uuid \n  AND e.is_active = true \nGROUP BY e.id, e.profile_id, p.full_name \nORDER BY active_tasks_count ASC, e.id ASC \nLIMIT 1;",
+        "options": {}
+      },
+      "id": "eaff7d75-f836-4a5b-9038-6ae052121e67",
+      "name": "Find Active Staff with Lowest Workload",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [864, 896]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE public.tasks \nSET assigned_employee_id = '{{ $json.employee_id }}'::uuid, status = 'assigned' \nWHERE id = '{{ $('Fetch Task & Check State').item.json.id }}'::uuid \nRETURNING id, title, priority, status, assigned_employee_id;",
+        "options": {}
+      },
+      "id": "a31e6349-f528-44ec-acdb-b8d90976ddef",
+      "name": "Update Task to Assigned",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1104, 896]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO public.notifications (profile_id, title, message, is_read) \nVALUES (\n  '{{ $('Find Active Staff with Lowest Workload').item.json.profile_id }}'::uuid, \n  'New Task Assigned', \n  'You have been assigned task: ' || '{{ $json.title }}', \n  false\n) RETURNING id;",
+        "options": {}
+      },
+      "id": "20f08b8d-a17a-4d61-b159-125c3f6311ff",
+      "name": "Insert Notification for Staff",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1344, 896]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'success', message: 'Task assigned successfully', task_id: $json.id } }}",
+        "options": {}
+      },
+      "id": "3acf292c-227f-46eb-ae90-f9721305f79d",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1584, 896]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'skipped', message: 'Task already assigned or completed' } }}",
+        "options": {}
+      },
+      "id": "0f3410ec-dec1-4f5b-b74e-e0ef5c9ad0bc",
+      "name": "Respond Skipped",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [864, 704]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger (Supabase DB Webhook / Gateway)": {
+      "main": [[{ "node": "Validate Task ID Exists", "type": "main", "index": 0 }]]
+    },
+    "Validate Task ID Exists": {
+      "main": [[{ "node": "Fetch Task & Check State", "type": "main", "index": 0 }]]
+    },
+    "Fetch Task & Check State": {
+      "main": [[{ "node": "Already Assigned? (Idempotency)", "type": "main", "index": 0 }]]
+    },
+    "Already Assigned? (Idempotency)": {
+      "main": [
+        [{ "node": "Respond Skipped", "type": "main", "index": 0 }],
+        [{ "node": "Find Active Staff with Lowest Workload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Find Active Staff with Lowest Workload": {
+      "main": [[{ "node": "Update Task to Assigned", "type": "main", "index": 0 }]]
+    },
+    "Update Task to Assigned": {
+      "main": [[{ "node": "Insert Notification for Staff", "type": "main", "index": 0 }]]
+    },
+    "Insert Notification for Staff": {
+      "main": [[{ "node": "Respond Success", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
