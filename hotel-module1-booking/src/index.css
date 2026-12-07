@@ -1,0 +1,25 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Cairo:wght@300;400;500;600;700&display=swap');
+
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #16324F;
+  --color-secondary: #267C83;
+  --color-background: #F4F7FA;
+  --color-surface: #FFFFFF;
+  --color-text: #263445;
+  --color-muted: #64748B;
+  --color-border: #E2E8F0;
+  --color-success: #16A34A;
+  --color-warning: #D97706;
+  --color-danger: #DC2626;
+  --color-info: #2563EB;
+
+  --font-sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-arabic: 'Cairo', ui-sans-serif, system-ui, sans-serif;
+}
+
+/* When Arabic is active, switch font */
+[lang="ar"] body {
+  font-family: var(--font-arabic);
+}
