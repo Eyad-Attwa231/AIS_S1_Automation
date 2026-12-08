@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --color-primary: #16324F;
+    --color-secondary: #267C83;
+    --color-background: #F4F7FA;
+    --color-surface: #FFFFFF;
+    --color-text-main: #263445;
+    --color-text-muted: #64748B;
+    --color-border: #E2E8F0;
+  }
+
+  body {
+    background-color: #F4F7FA;
+    color: #263445;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  [dir="rtl"] body,
+  [dir="rtl"] {
+    font-family: 'Cairo', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+}
+
+/* Custom scrollbars and transitions */
+* {
+  border-color: #E2E8F0;
+}
